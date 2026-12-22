@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { VideoExplainer } from "@/lib/alphaxiv/types";
 import { primeVideosOnGesture } from "@/lib/media-unlock";
+import { Captions } from "./Captions";
 import { PlayIcon, RotateIcon, VolumeOffIcon, VolumeOnIcon } from "./icons";
 
 type Props = {
@@ -34,12 +35,8 @@ const controlClass =
 const RETRY_MS = 600;
 /** Events that count as a user gesture for media playback on mobile browsers. */
 const GESTURE_EVENTS = ["pointerup", "touchend", "click", "keydown"] as const;
-
-
-function setCaptionMode(video: HTMLVideoElement | null, mode: TextTrackMode) {
-  const track = video?.textTracks[0];
-  if (track) track.mode = mode;
-}
+/** Waits before reloading a video that failed to load; then "Try again" is shown. */
+const RELOAD_DELAYS_MS = [500, 2000];
 
 /**
  * Presents a 16:9 explainer in a 9:16 viewport: a blurred, zoomed copy fills
@@ -70,6 +67,8 @@ export function VideoStage({
   const holdTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const holding = useRef(false);
   const userPaused = useRef(false);
+  const reloads = useRef(0);
+  const reloadTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeRef = useRef(active);
   const mutedRef = useRef(muted);
 
@@ -166,10 +165,50 @@ export function VideoStage({
     if (video) video.muted = active ? muted : true;
   }, [muted, active]);
 
-  // Show or hide the captions track.
+  // A media element never recovers from a load error by itself: play() keeps
+  // failing until load() is called again.
+  const reload = useCallback(() => {
+    if (reloadTimer.current) clearTimeout(reloadTimer.current);
+    reloadTimer.current = null;
+    setFailed(false);
+    videoRef.current?.load();
+    startPlayback();
+  }, [startPlayback]);
+
+  const handleError = useCallback(() => {
+    const delay = RELOAD_DELAYS_MS[reloads.current];
+    if (delay === undefined) {
+      setBuffering(false);
+      setFailed(true);
+      return;
+    }
+    reloads.current += 1;
+    setBuffering(true);
+    if (reloadTimer.current) clearTimeout(reloadTimer.current);
+    reloadTimer.current = setTimeout(reload, delay);
+  }, [reload]);
+
+  const retryByHand = useCallback(() => {
+    reloads.current = 0;
+    userPaused.current = false;
+    setBuffering(true);
+    reload();
+  }, [reload]);
+
+  // A neighbour that failed while preloading gets a fresh start when swiped to.
   useEffect(() => {
-    setCaptionMode(videoRef.current, captionsOn && active ? "showing" : "hidden");
-  }, [captionsOn, active]);
+    if (!active || !videoRef.current?.error) return;
+    reloads.current = 0;
+    const timer = setTimeout(reload, 0);
+    return () => clearTimeout(timer);
+  }, [active, reload]);
+
+  useEffect(
+    () => () => {
+      if (reloadTimer.current) clearTimeout(reloadTimer.current);
+    },
+    [],
+  );
 
   // Progress bar and backdrop sync, driven by rAF to avoid React re-renders.
   useEffect(() => {
@@ -314,8 +353,9 @@ export function VideoStage({
         aria-label={paused ? `Play explainer for ${title}` : `Pause explainer for ${title}`}
       />
 
-      {/* Centered 16:9 player, nudged up so the caption overlay doesn't cover it. */}
-      <div className={`pointer-events-none absolute inset-x-0 ${frameTop} z-0 -translate-y-1/2`}>
+      {/* Centered 16:9 player, nudged up so the caption overlay doesn't cover it.
+          Above the tap target once failed, so that "Try again" and the link can be tapped. */}
+      <div className={`pointer-events-none absolute inset-x-0 ${frameTop} ${failed ? "z-20" : "z-0"} -translate-y-1/2`}>
         <div
           className="relative mx-auto aspect-video overflow-hidden shadow-2xl shadow-black/60 sm:rounded-lg"
           style={frameStyle}
@@ -326,7 +366,6 @@ export function VideoStage({
             className="h-full w-full bg-black object-contain"
             src={explainer.src}
             poster={explainer.poster ?? undefined}
-            crossOrigin="anonymous"
             playsInline
             muted
             autoPlay={active}
@@ -338,6 +377,7 @@ export function VideoStage({
               setBuffering(false);
               setPaused(false);
               setFailed(false);
+              reloads.current = 0;
             }}
             onLoadedData={startPlayback}
             onCanPlay={() => {
@@ -345,12 +385,11 @@ export function VideoStage({
               // Retry autoplay if an earlier play() was interrupted while loading.
               startPlayback();
             }}
-            onError={() => setFailed(true)}
-          >
-            {explainer.captions && (
-              <track kind="captions" src={explainer.captions} srcLang="en" label="English" />
-            )}
-          </video>
+            onError={handleError}
+          />
+          {active && captionsOn && explainer.captions && !failed && (
+            <Captions src={explainer.captions} videoRef={videoRef} />
+          )}
           {active && buffering && !failed && (
             <div className="absolute inset-0 grid place-items-center">
               <span className="size-9 animate-spin rounded-full border-2 border-white/30 border-t-white" />
@@ -358,12 +397,19 @@ export function VideoStage({
           )}
           {failed && (
             <div className="pointer-events-auto absolute inset-0 z-20 grid place-items-center bg-black/80 p-4 text-center text-sm">
-              <p>
-                This explainer couldn&apos;t load.{" "}
+              <div className="flex flex-col items-center gap-3">
+                <p>This explainer couldn&apos;t load.</p>
+                <button
+                  type="button"
+                  onClick={retryByHand}
+                  className="rounded-full bg-white px-5 py-2 font-semibold text-black"
+                >
+                  Try again
+                </button>
                 <a href={paperUrl} target="_blank" rel="noopener noreferrer" className="font-semibold underline">
                   Watch it on alphaXiv
                 </a>
-              </p>
+              </div>
             </div>
           )}
         </div>
